@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>delegation-payback</title>
+<style>
+:root{color-scheme:dark}
+body{margin:0 auto;max-width:860px;padding:24px 16px;background:#0f1216;color:#e3e7ec;font:15px/1.5 system-ui,sans-serif}
+h1{margin:0;font-size:1.6rem} h2{margin:0 0 8px;font-size:1.1rem;overflow-wrap:anywhere}
+p{margin:6px 0} .muted{color:#98a3b0}
+textarea{box-sizing:border-box;width:100%;height:220px;padding:10px;background:#161b22;color:inherit;border:1px solid #303844;border-radius:8px;font:13px/1.45 ui-monospace,monospace;white-space:pre}
+.bar{display:flex;flex-wrap:wrap;gap:12px;align-items:center;margin:10px 0}
+button{padding:7px 16px;border:1px solid #3d4857;border-radius:6px;background:#212936;color:inherit;cursor:pointer}
+button.primary{background:#2f6feb;border-color:#2f6feb;color:#fff}
+#label{display:inline-block;padding:2px 10px;border:1px solid #d29922;border-radius:99px;color:#e3b341;font-size:.85rem}
+#label.own{border-color:#3d4857;color:#98a3b0}
+.card{margin:16px 0;padding:14px;background:#161b22;border:1px solid #303844;border-radius:10px;overflow-x:auto}
+table{width:100%;border-collapse:collapse;font-variant-numeric:tabular-nums}
+th,td{padding:4px 8px;text-align:right;border-bottom:1px solid #262d38;white-space:nowrap}
+th:first-child,td:first-child{text-align:left}
+.flag{margin:8px 0;padding:6px 10px;border-left:3px solid #f0883e;background:#2b2016}
+.advice{margin-top:10px;font-weight:600}
+#error{color:#ff7b72}
+</style>
+</head>
+<body>
+<h1>delegation-payback</h1>
+<p class="muted">Did spawning subagents pay off? Compare solo, parallel and free-choice runs of the same task, using the same model and harness.</p>
+<p><span id="label"></span></p>
+<textarea id="csv" spellcheck="false" aria-label="Run data as CSV"></textarea>
+<div class="bar">
+  <button class="primary" id="analyze">Analyze</button>
+  <button id="demo">Load demo data</button>
+  <label>Savings threshold <input type="range" id="threshold" min="10" max="90" value="50"> <output id="pct">50%</output></label>
+</div>
+<p class="muted">Columns: task, strategy (free-choice, solo, parallel), success (1 or 0), time_seconds, cost_usd. A missed saving needs a cut in time or cost of at least the threshold, no increase in the other, and success in every run.</p>
+<p id="error" role="alert"></p>
+<div id="results" aria-live="polite"></div>
+
+<script id="demo-data" type="text/csv">
+task,strategy,success,time_seconds,cost_usd
+audit-12-modules,free-choice,1,610,0.92
+audit-12-modules,free-choice,1,655,0.98
+audit-12-modules,free-choice,1,590,0.89
+audit-12-modules,solo,1,640,0.90
+audit-12-modules,solo,1,602,0.88
+audit-12-modules,solo,1,668,0.95
+audit-12-modules,parallel,1,240,0.86
+audit-12-modules,parallel,1,265,0.91
+audit-12-modules,parallel,1,228,0.84
+rename-config-key,free-choice,1,95,0.11
+rename-config-key,free-choice,1,88,0.10
+rename-config-key,free-choice,1,102,0.12
+rename-config-key,parallel,1,150,0.34
+rename-config-key,parallel,0,171,0.39
+rename-config-key,parallel,1,143,0.31
+fix-flaky-test,free-choice,1,420,0.74
+fix-flaky-test,free-choice,0,510,0.88
+fix-flaky-test,free-choice,1,465,0.81
+fix-flaky-test,solo,1,205,0.29
+fix-flaky-test,solo,1,188,0.26
+fix-flaky-test,solo,1,231,0.33
+migrate-schema,solo,1,300,0.40
+migrate-schema,solo,0,280,0.37
+migrate-schema,solo,1,320,0.43
+migrate-schema,parallel,1,260,1.05
+migrate-schema,parallel,1,245,0.98
+migrate-schema,parallel,1,275,1.12
+</script>
+<script id="core">
+"use strict";
+const COLUMNS = ["task", "strategy", "success", "time_seconds", "cost_usd"];
+const STRATEGIES = ["free-choice", "solo", "parallel"];
+const NUMBER = /^(\d+(\.\d*)?|\.\d+)([eE][+-]?\d+)?$/;
+const EPS = 1e-9;
+
+function records(text) {
+  const out = [];
+  let row = [], field = "", quoted = false, closed = false, line = 1;
+  text = text.replace(/^\uFEFF/, "").replace(/\r\n?/g, "\n");
+  if (!text.endsWith("\n")) text += "\n";
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i];
+    if (quoted) {
+      if (c !== '"') { field += c; if (c === "\n") line++; }
+      else if (text[i + 1] === '"') { field += '"'; i++; }
+      else { quoted = false; closed = true; }
+    } else if (c === "," || c === "\n") {
+      row.push(field.trim()); field = ""; closed = false;
+      if (c === "\n") { if (row.some(Boolean)) out.push({ row, line }); row = []; line++; }
+    } else if (closed) {
+      throw new Error(`line ${line}: bad CSV (text after closing quote)`);
+    } else if (c === '"' && field === "") quoted = true;
+    else field += c;
+  }
+  if (quoted) throw new Error(`line ${line - 1}: bad CSV (unclosed quote)`);
+  return out;
+}
+
+function parse(text) {
+  const [head, ...rest] = records(text);
+  if (head && [...head.row].sort().join() !== [...COLUMNS].sort().join())
+    throw new Error(`line ${head.line}: header must be ${COLUMNS.join(",")}`);
+  if (!rest.length) throw new Error("no data rows found");
+  return rest.map(({ row, line }) => {
+    const fail = msg => { throw new Error(`line ${line}: ${msg}`); };
+    if (row.length !== head.row.length) fail(`expected ${head.row.length} fields, got ${row.length}`);
+    const run = Object.fromEntries(head.row.map((name, i) => [name, row[i]]));
+    if (!run.task) fail("task is empty");
+    if (!STRATEGIES.includes(run.strategy)) fail(`strategy must be one of ${STRATEGIES.join(", ")}, got '${run.strategy}'`);
+    if (run.success !== "0" && run.success !== "1") fail(`success must be 1 or 0, got '${run.success}'`);
+    run.success = Number(run.success);
+    for (const name of ["time_seconds", "cost_usd"]) {
+      if (!NUMBER.test(run[name]) || Number(run[name]) > 1e12) fail(`${name} must be a number from 0 to 1e12, got '${run[name]}'`);
+      run[name] = Number(run[name]);
+    }
+    return run;
+  });
+}
+
+function summarise(runs) {
+  const n = runs.length, sum = key => runs.reduce((a, r) => a + r[key], 0);
+  const wins = sum("success");
+  // Rounded so that float noise cannot break ties between equal means.
+  const mean = key => Number((sum(key) / n).toFixed(9));
+  return { runs: n, wins, rate: wins / n, time: mean("time_seconds"), cost: mean("cost_usd") };
+}
+
+const fixed = (value, places) => (Math.floor(value * 10 ** places + 0.5) / 10 ** places).toFixed(places);
+
+const cut = (base, alt) => base ? (base - alt) / base : 0;
+
+function change(base, alt, word) {
+  if (!base) return alt === base ? `${word} unchanged` : `${word} up from zero`;
+  const delta = (alt - base) / base;
+  if (Math.abs(delta) < 0.0005) return `${word} unchanged`;
+  return `${word} ${delta > 0 ? "up" : "down"} ${fixed(Math.abs(delta) * 100, 1)}%`;
+}
+
+function analyzeTask(stats, threshold) {
+  const names = [...stats.keys()];
+  let base = stats.has("free-choice") ? "free-choice" : null;
+  if (!base) {
+    for (const name of names) {
+      const s = stats.get(name), b = stats.get(base);
+      if (s.wins && (!b || s.cost > b.cost || (s.cost === b.cost && s.time > b.time))) base = name;
+    }
+  }
+  const flags = [], notes = [];
+  for (const [name, alt] of stats) {
+    if (!base || name === base) continue;
+    const b = stats.get(base);
+    const timeCut = cut(b.time, alt.time), costCut = cut(b.cost, alt.cost);
+    const slower = alt.time > b.time + EPS, costlier = alt.cost > b.cost + EPS;
+    const diff = `${change(b.time, alt.time, "time")}, ${change(b.cost, alt.cost, "cost")}`;
+    const reliable = alt.wins === alt.runs;
+    if (reliable && !slower && !costlier && Math.max(timeCut, costCut) >= threshold - EPS) {
+      flags.push({ strategy: name, timeCut, costCut, diff });
+      continue;
+    }
+    const why = slower && costlier ? "lost on both time and cost"
+      : !reliable ? `failed ${alt.runs - alt.wins} of ${alt.runs} runs`
+      : slower || costlier ? "one metric went up"
+      : "saving is below the threshold";
+    notes.push(`${name} vs ${base}: ${diff}; not flagged, ${why}.`);
+  }
+  const reliable = names.filter(n => stats.get(n).wins === stats.get(n).runs);
+  const pct = `${Number((threshold * 100).toFixed(4))}%`;
+  let advice;
+  if (names.length === 1) advice = `Only ${names[0]} was run. Add another strategy to compare.`;
+  else if (flags.length) {
+    const best = flags.reduce((a, f) => f.timeCut + f.costCut > a.timeCut + a.costCut ? f : a);
+    const n = stats.get(best.strategy).runs;
+    advice = `Use ${best.strategy} instead of ${base}: ${best.diff}, succeeded in ${n} of ${n} runs.`;
+  } else if (!reliable.length) advice = "No strategy succeeded in every run. Fix reliability before optimising time or cost.";
+  else if (reliable.includes(base)) advice = `Keep ${base}. No alternative met the savings rule at ${pct}.`;
+  else advice = `${base} had failed runs. ${reliable.join(" and ")} succeeded in every run, but did not meet the savings rule at ${pct}.`;
+  if (names.length > 1 && names.some(n => stats.get(n).runs < 3)) advice += " Small sample (under 3 runs): treat as a hint.";
+  return { baseline: base, stats, flags, notes, advice };
+}
+
+function analyze(runs, threshold = 0.5) {
+  const tasks = new Map();
+  for (const run of runs) {
+    if (!tasks.has(run.task)) tasks.set(run.task, {});
+    (tasks.get(run.task)[run.strategy] ||= []).push(run);
+  }
+  return new Map([...tasks].map(([task, groups]) => [task, analyzeTask(
+    new Map(STRATEGIES.filter(s => groups[s]).map(s => [s, summarise(groups[s])])), threshold)]));
+}
+</script>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+const DEMO = $("demo-data").textContent.trim() + "\n";
+
+function el(tag, text, cls) {
+  const node = document.createElement(tag);
+  if (text !== undefined) node.textContent = text;
+  if (cls) node.className = cls;
+  return node;
+}
+
+function card(task, res) {
+  const box = el("section", undefined, "card");
+  box.append(el("h2", task), el("p", `Baseline: ${res.baseline || "none, no successful runs"}`, "muted"));
+  const table = el("table");
+  const addRow = (tag, cells) => {
+    const tr = el("tr");
+    tr.append(...cells.map(c => el(tag, c)));
+    table.append(tr);
+  };
+  addRow("th", ["Strategy", "Runs", "Success rate", "Mean time", "Mean cost"]);
+  for (const [name, s] of res.stats)
+    addRow("td", [name, s.runs, `${fixed(s.rate * 100, 0)}%`, `${fixed(s.time, 1)}s`, `$${fixed(s.cost, 4)}`]);
+  box.append(table);
+  for (const f of res.flags) box.append(el("p", `Missed saving: ${f.strategy} (${f.diff})`, "flag"));
+  for (const note of res.notes) box.append(el("p", note, "muted"));
+  box.append(el("p", `Recommendation: ${res.advice}`, "advice"));
+  return box;
+}
+
+function updateLabel() {
+  const isDemo = $("csv").value.trim() === DEMO.trim();
+  $("label").textContent = isDemo ? "DEMO DATA: invented sample, not real measurements" : "Your data (or edited demo data)";
+  $("label").className = isDemo ? "" : "own";
+}
+
+function run() {
+  const percent = Number($("threshold").value);
+  $("pct").textContent = `${percent}%`;
+  $("error").textContent = "";
+  $("results").replaceChildren();
+  updateLabel();
+  try {
+    const results = analyze(parse($("csv").value), percent / 100);
+    $("results").append(...[...results].map(([task, res]) => card(task, res)));
+  } catch (err) {
+    $("error").textContent = `Error: ${err.message}`;
+  }
+}
+
+function loadDemo() { $("csv").value = DEMO; run(); }
+
+$("analyze").addEventListener("click", run);
+$("demo").addEventListener("click", loadDemo);
+$("threshold").addEventListener("input", run);
+$("csv").addEventListener("input", () => {
+  updateLabel();
+  $("results").replaceChildren();
+  $("error").textContent = "";
+});
+loadDemo();
+</script>
+</body>
+</html>
